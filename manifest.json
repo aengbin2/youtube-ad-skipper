@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "유튜브 광고 자동 넘기기",
+  "version": "1.2.0",
+  "description": "유튜브 광고를 자동으로 음소거하고, 건너뛰거나 빠르게 재생해 넘깁니다.",
+  "permissions": ["storage"],
+  "action": {
+    "default_title": "유튜브 광고 자동 넘기기",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://www.youtube.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
