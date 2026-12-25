@@ -11,6 +11,7 @@
     fieldset { margin: 4px 0 0; padding: 4px 0 0; border: 0; border-top: 1px solid #8886; }
     fieldset:disabled { opacity: .45; }
     input { width: 18px; height: 18px; accent-color: #d00; }
+    #last { margin: 8px 0 0; padding: 8px 0 0; border-top: 1px solid #8886; font-size: 12px; }
   </style>
 </head>
 <body>
@@ -21,6 +22,7 @@
     <label>멈추면 실제 클릭 (알림 표시) <input type="checkbox" id="unstick"></label>
     <label>광고 빨리 감기 <input type="checkbox" id="speed"></label>
   </fieldset>
+  <p id="last" hidden></p>
   <script src="popup.js"></script>
 </body>
 </html>

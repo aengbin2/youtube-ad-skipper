@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  // 유튜브 화면 구조가 바뀌면 주로 이 세 값을 고치면 됩니다.
+  // 유튜브 화면 구조가 바뀌면 주로 이 값들을 고치면 됩니다.
   const PLAYER_SELECTOR = '#movie_player';
   const AD_CLASSES = ['ad-showing', 'ad-interrupting'];
   const SKIP_SELECTOR = [
@@ -9,20 +9,26 @@
     '.ytp-ad-skip-button-modern',
     '.ytp-ad-skip-button',
     '.ytp-ad-skip-button-container button',
+    'button[id^="skip-button"]',
   ].join(',');
+  // 위 이름으로 찾지 못하면 버튼 글자로 찾습니다.
+  const SKIP_TEXT = /^(광고 ?)?건너뛰기$|^skip( ads?)?$/i;
 
   const FAST_RATE = 16; // 크롬이 허용하는 최고 배속
   const CHECK_MS = 300;
   const STUCK_MS = 150; // 광고가 끝났는데 버튼이 이만큼 남아 있으면 멈춘 것으로 봅니다.
-  const CLICK_TIMEOUT_MS = 4000; // 이 시간 안에 버튼을 누르지 못하면 포기하고 다시 시도합니다.
+  const JUMP_WAIT_MS = 800; // 끝으로 이동한 뒤 이만큼 지나도 그대로면 이동이 통하지 않은 것으로 봅니다.
+  const CLICK_TIMEOUT_MS = 1500; // 이 시간 안에 버튼을 누르지 못하면 포기합니다.
   const CLICK_RESULT_MS = 500; // 클릭한 뒤 광고가 넘어가는지 지켜보는 시간
+  const RELOAD_GAP_MS = 3000; // 영상을 연달아 다시 불러오지 않도록 두는 간격
   const DEFAULTS = { enabled: true, mute: true, skip: true, unstick: true, speed: true };
 
   let settings = { ...DEFAULTS };
   let player = null;
-  let stuckSince = 0;
+  let jumpedSrc = ''; // 이미 끝으로 이동해 본 광고
+  let stuck = null; // { ended, since }
   let clicking = false;
-  let useMouse = false; // Enter가 통하지 않으면 다음에는 마우스로 누릅니다.
+  let reloadedAt = 0;
 
   // 본 영상에서 마지막으로 확인한 소리/속도 상태
   let normal = null; // { muted, rate }
@@ -39,7 +45,10 @@
   };
 
   const findSkipButton = () =>
-    isAd() ? [...player.querySelectorAll(SKIP_SELECTOR)].find(isVisible) : undefined;
+    isAd()
+      ? [...player.querySelectorAll(SKIP_SELECTOR)].find(isVisible) ||
+        [...player.querySelectorAll('button')].find((el) => SKIP_TEXT.test(el.textContent.trim()) && isVisible(el))
+      : undefined;
 
   function speedUp(video) {
     if (video.playbackRate === FAST_RATE) return;
@@ -61,41 +70,66 @@
     changed = null;
   }
 
-  // 디버거로 실제 클릭을 보냅니다. 클릭하는 동안 브라우저에 "디버깅" 알림이 뜹니다.
+  // 디버거로 버튼을 실제로 누릅니다. 누르는 동안 브라우저에 "디버깅" 알림이 뜹니다.
+  // 성공하면 null, 실패하면 이유를 돌려줍니다.
   async function realClick() {
-    clicking = true;
     try {
       const deadline = Date.now() + CLICK_TIMEOUT_MS;
-      const clicked = await Promise.race([
-        chrome.runtime.sendMessage({ type: 'skip-click', deadline, useMouse }).catch(() => false),
-        wait(CLICK_TIMEOUT_MS + CLICK_RESULT_MS).then(() => false),
+      const { error } = await Promise.race([
+        chrome.runtime.sendMessage({ type: 'skip-click', deadline }),
+        wait(CLICK_TIMEOUT_MS).then(() => ({ error: '응답이 늦음' })),
       ]);
-      if (clicked) await wait(CLICK_RESULT_MS);
-      useMouse = !useMouse && !!findSkipButton();
+      if (error) return error;
+    } catch (error) {
+      return error.message;
+    }
+    await wait(CLICK_RESULT_MS);
+    return findSkipButton() ? '눌러도 넘어가지 않음' : null;
+  }
+
+  // 이동으로 넘어가지 않는 광고를 처리합니다. 실제로 눌러 보고, 안 되면 영상을 다시 불러옵니다.
+  async function forceSkip() {
+    clicking = true;
+    try {
+      const error = settings.unstick ? await realClick() : '실제 클릭 꺼짐';
+      let how = 'click';
+      if (error) {
+        if (!findSkipButton() || Date.now() - reloadedAt < RELOAD_GAP_MS) return;
+        reloadedAt = Date.now();
+        how = 'reload';
+        document.dispatchEvent(new Event('yt-ad-skipper-reload')); // page.js가 받습니다.
+      }
+      await chrome.storage.local.set({ lastStuck: { at: Date.now(), how, error } });
+    } catch {
+      // 확장 프로그램이 새로고침된 뒤의 옛 탭에서는 기록할 수 없습니다.
     } finally {
       clicking = false;
-      stuckSince = 0;
+      stuck = null;
     }
   }
 
   function skipAd(video) {
+    if (clicking) return;
     if (!findSkipButton()) {
-      stuckSince = 0;
+      stuck = null;
+      jumpedSrc = '';
       return;
     }
     // 유튜브는 프로그램이 만든 클릭을 무시하므로, 버튼이 보이면 광고 끝으로 이동합니다.
-    if (Number.isFinite(video.duration) && video.currentTime < video.duration) {
+    const ended = !Number.isFinite(video.duration) || video.currentTime >= video.duration;
+    if (!ended && jumpedSrc !== video.currentSrc) {
+      jumpedSrc = video.currentSrc;
       video.currentTime = video.duration;
-      stuckSince = 0;
+      stuck = null;
       return;
     }
-    // 광고는 끝났는데 버튼만 남아 멈추는 경우가 있습니다. 이때는 실제 클릭으로 풉니다.
-    if (!settings.unstick || clicking) return;
-    if (!stuckSince) {
-      stuckSince = Date.now();
-      setTimeout(check, STUCK_MS);
+    // 광고가 끝났는데 버튼만 남아 멈추거나, 이동이 통하지 않는 경우입니다.
+    const limit = ended ? STUCK_MS : JUMP_WAIT_MS;
+    if (!stuck || stuck.ended !== ended) {
+      stuck = { ended, since: Date.now() };
+      setTimeout(check, limit);
     }
-    if (Date.now() - stuckSince >= STUCK_MS) realClick();
+    if (Date.now() - stuck.since >= limit) forceSkip();
   }
 
   function handleAd(video) {
@@ -141,32 +175,20 @@
       return;
     }
     restore();
-    stuckSince = 0;
+    stuck = null;
+    jumpedSrc = '';
     if (!isAd()) normal = { muted: video.muted, rate: video.playbackRate };
   }
 
   // 광고 시작/종료는 즉시 감지하고, 건너뛰기 버튼은 주기적으로 확인합니다.
   const observer = new MutationObserver(check);
 
-  // 누르기 직전에 background.js가 버튼에 초점을 맞추게 하거나 현재 위치를 물어봅니다.
+  // 누르기 직전에 background.js가 버튼에 초점을 맞추게 합니다.
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    if (message.type === 'skip-focus') {
-      const target = findSkipButton();
-      target?.focus({ preventScroll: true });
-      sendResponse({ focused: !!target && document.activeElement === target });
-      return;
-    }
-    if (message.type !== 'skip-point') return;
-    const button = findSkipButton();
-    let point = null;
-    if (button) {
-      const box = button.getBoundingClientRect();
-      const x = box.left + box.width / 2;
-      const y = box.top + box.height / 2;
-      // 버튼이 화면 밖에 있거나 가려져 있으면 다른 것을 누르지 않도록 포기합니다.
-      if (button.contains(document.elementFromPoint(x, y))) point = { x, y };
-    }
-    sendResponse({ found: !!button, point });
+    if (message.type !== 'skip-focus') return;
+    const target = findSkipButton();
+    target?.focus({ preventScroll: true });
+    sendResponse({ focused: !!target && document.activeElement === target });
   });
 
   chrome.storage.onChanged.addListener((changes) => {
